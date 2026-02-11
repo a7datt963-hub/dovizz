@@ -15,46 +15,66 @@ function getSyriaTime() {
     return new Date(new Date().toLocaleString("en-US", {timeZone: "Asia/Damascus"}));
 }
 
-// دالة جلب السعر التلقائي من المصدر
+// دالة جلب السعر التلقائي (المعدلة لتناسب الرابط الجديد)
 async function fetchAutoRate() {
     try {
-        const resp = await axios.get("https://sse.sp-today.com/snapshot");
-        const data = resp.data.data || resp.data;
-        const usd = data.currencies['USD:damascus'];
-        return { buy: usd.buy, sell: usd.sell };
+        const resp = await axios.get("https://sse.sp-today.com/snapshot", {
+            headers: { 'User-Agent': 'Mozilla/5.0' }
+        });
+        // الوصول للبيانات: data -> currencies -> USD:damascus
+        const usdData = resp.data.data.currencies['USD:damascus'];
+        return { 
+            buy: usdData.buy, 
+            sell: usdData.sell 
+        };
     } catch (e) {
+        console.error("خطأ في جلب السعر من المصدر:", e.message);
         return null;
     }
 }
 
+// جلب البيانات الأساسية (المعدلة للتحديث التلقائي)
 app.get('/api/data', async (req, res) => {
-    const { data: settings } = await supabase.from('settings').select('*').single();
-    const { data: notifications } = await supabase.from('notifications').select('*').order('created_at', { ascending: false });
+    try {
+        const { data: settings, error: settingsError } = await supabase.from('settings').select('*').single();
+        const { data: notifications } = await supabase.from('notifications').select('*').order('created_at', { ascending: false });
 
-    let finalData = { ...settings };
-    const now = getSyriaTime();
-    const hour = now.getHours();
+        if (settingsError) throw settingsError;
 
-    // منطق السوق التلقائي
-    if (settings.market_mode === 'auto') {
-        if (hour >= 10 && hour < 11) finalData.market_status = 'opening';
-        else if (hour >= 11 && hour < 20) finalData.market_status = 'open';
-        else finalData.market_status = 'closed';
-    }
+        let finalData = { ...settings };
+        const now = getSyriaTime();
+        const hour = now.getHours();
 
-    // منطق السعر التلقائي
-    if (settings.rate_mode === 'auto') {
-        const autoPrice = await fetchAutoRate();
-        if (autoPrice) {
-            finalData.buy_price = autoPrice.buy;
-            finalData.sell_price = autoPrice.sell;
+        // تحديث حالة السوق تلقائياً حسب الوقت
+        if (settings.market_mode === 'auto') {
+            if (hour >= 10 && hour < 11) finalData.market_status = 'opening';
+            else if (hour >= 11 && hour < 20) finalData.market_status = 'open';
+            else finalData.market_status = 'closed';
         }
-    }
 
-    res.json({ settings: finalData, notifications });
+        // تحديث السعر تلقائياً إذا كان الوضع auto
+        if (settings.rate_mode === 'auto') {
+            const autoPrice = await fetchAutoRate();
+            if (autoPrice) {
+                finalData.buy_price = autoPrice.buy;
+                finalData.sell_price = autoPrice.sell;
+
+                // حفظ السعر الجديد والحالة في قاعدة البيانات فوراً
+                await supabase.from('settings').update({
+                    buy_price: autoPrice.buy,
+                    sell_price: autoPrice.sell,
+                    market_status: finalData.market_status
+                }).eq('id', 1);
+            }
+        }
+
+        res.json({ settings: finalData, notifications });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
 });
 
-// تحديث الإعدادات (لوحة التحكم)
+// تحديث الإعدادات يدوياً من لوحة التحكم
 app.post('/api/update', async (req, res) => {
     const { password, updates } = req.body;
     const { data: settings } = await supabase.from('settings').select('admin_password').single();
